@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""
+TradingView Agent CLI (tv-cli) — AI-agent-native, token-efficient CLI
+for getting data from scanner.tradingview.com.
+
+No API key required. Delayed data (free tier).
+Stdlib-only: urllib, argparse, sqlite3, json, threading.
+
+Usage:
+  tv-cli quote AAPL MSFT NVDA
+  tv-cli quote AAPL -o /tmp/result.json
+  tv-cli ta AAPL --cols momentum
+  tv-cli fund AAPL MSFT
+  tv-cli screen --limit 10 --sort change --order desc
+  tv-cli --market crypto screen --limit 5
+  tv-cli search apple
+  tv-cli resolve Apple Microsoft NVIDIA
+  tv-cli --list-columns          # show all column groups
+  tv-cli --list-templates        # show all templates
+  tv-cli --build-cache           # build local symbol cache for fast search
+  tv-cli --serve                 # daemon mode (stdin JSON-line protocol)
+  tv-cli --install               # symlink to ~/.local/bin/
+"""
+
+import sys
+import json
+import argparse
+import stat
+import os
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from commands.query import (
+    quote, ta, fund, screen, search, resolve, build_cache, _SYMBOL_CACHE,
+    _load_symbol_cache, _build_symbol_cache,
+    EXIT_OK, EXIT_ERROR, EXIT_NO_DATA, EXIT_BAD_SYMBOL,
+)
+from commands.history import history, RANGES, INTERVALS
+from commands.features import candles, premarket, postmarket, sectors, macro, cmd_find
+from commands.pipeline import pipeline, single_backtest
+from commands.backtest import STRATEGIES
+from utils.formatter import handle_output, error_out
+from core.endpoints import (
+    MARKETS, COLUMNS, TEMPLATES, CANDLE_PATTERNS,
+    PREMARKET_COLS, POSTMARKET_COLS, CLASSIFICATION_COLS,
+    PERFORMANCE_COLS, VOLATILITY_COLS, LIQUIDITY_COLS,
+    find_indicator,
+)
+
+from commands.history import history, RANGES, INTERVALS
+def do_install():
+    """Symlink tv-cli to ~/.local/bin/ for global access."""
+    target = Path.home() / ".local" / "bin" / "tv-cli"
+    source = Path(__file__).resolve()
+    source.chmod(source.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() or target.is_symlink():
+        target.unlink()
+    os.symlink(str(source), str(target))
+    print(f"Installed: tv-cli -> {source}")
+
+
+def cmd_list_columns():
+    """Print all column groups and templates."""
+    print("Column groups (use --cols <name>):")
+    for k, v in sorted(COLUMNS.items()):
+        print(f"  {k:8s} — {', '.join(v[:6])}{'...' if len(v) > 6 else ''}")
+    print()
+    print("Templates (use --cols <name>):")
+    for k, v in sorted(TEMPLATES.items()):
+        print(f"  {k:12s} — {', '.join(v)}")
+
+
+def cmd_list_markets():
+    """Print available markets."""
+    print("Markets (use --market <name>):")
+    for k, v in sorted(MARKETS.items()):
+        print(f"  {k:10s} — {v}")
+
+
+def cmd_serve(market: str):
+    """Daemon mode: read JSON-line requests from stdin, write JSON responses.
+    
+    Protocol (one JSON object per line, newline-delimited):
+      IN:  {"cmd": "quote", "symbols": ["AAPL"], "cols": "ta", "market": "america"}
+      OUT: {"ok": true, "data": {...}}
+      
+      IN:  {"cmd": "search", "query": "tesla"}
+      OUT: {"ok": true, "data": {...}}
+    
+    Special commands:
+      {"cmd": "ping"}  → {"ok": true, "pong": true}
+      {"cmd": "quit"}  → exits daemon
+    """
+    print(json.dumps({"ok": True, "msg": "tv-cli daemon ready"}), flush=True)
+
+    # Pre-warm: load symbol cache
+    _load_symbol_cache()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            print(json.dumps({"ok": False, "error": "invalid json"}),
+                  flush=True)
+            continue
+
+        cmd = req.get("cmd", "")
+        try:
+            if cmd == "ping":
+                print(json.dumps({"ok": True, "pong": True}), flush=True)
+            elif cmd == "quit":
+                print(json.dumps({"ok": True, "msg": "bye"}), flush=True)
+                break
+            elif cmd == "quote":
+                syms = req.get("symbols", [])
+                mkt = req.get("market", market)
+                cols = req.get("cols", "quote")
+                data, code = quote(syms, mkt, columns=cols)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "ta":
+                syms = req.get("symbols", [])
+                mkt = req.get("market", market)
+                data, code = ta(syms, mkt)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "fund":
+                syms = req.get("symbols", [])
+                mkt = req.get("market", market)
+                data, code = fund(syms, mkt)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "screen":
+                mkt = req.get("market", market)
+                sb = req.get("sort", "volume")
+                so = req.get("order", "desc")
+                lim = req.get("limit", 10)
+                q = req.get("quality", True)
+                cols = req.get("cols", "sc")
+                data, code = screen(mkt, sort_by=sb, sort_order=so,
+                                    limit=lim, quality=q, columns=cols)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "search":
+                q = req.get("query", "")
+                mkt = req.get("market", market)
+                lim = req.get("limit", 10)
+                data, code = search(q, mkt, limit=lim)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "resolve":
+                names = req.get("names", [])
+                data, code = resolve(names)
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            elif cmd == "history":
+                syms = req.get("symbols", [])
+                rng = req.get("range", "1mo")
+                ival = req.get("interval", "1d")
+                mkt = req.get("market", market)
+                cmpct = req.get("compact", False)
+                if cmpct:
+                    from commands.history import history_compact
+                    data = history_compact(syms, rng, ival, mkt)
+                    code = EXIT_OK
+                else:
+                    data = history(syms, rng, ival, mkt)
+                    code = EXIT_OK if data["totalCount"] > 0 else EXIT_NO_DATA
+                print(json.dumps({"ok": code == EXIT_OK, "exit": code,
+                                  "data": data}, separators=(",", ":")),
+                      flush=True)
+            else:
+                print(json.dumps({"ok": False,
+                                  "error": f"unknown cmd: {cmd}"}),
+                      flush=True)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)}), flush=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    markers = ", ".join(sorted(MARKETS.keys()))
+    colgroups = ", ".join(sorted(COLUMNS.keys()))
+    templates = ", ".join(sorted(TEMPLATES.keys()))
+
+    p = argparse.ArgumentParser(
+        prog="tv-cli",
+        description="AI-native TradingView data CLI (no auth required)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""
+Examples:
+  tv-cli quote AAPL MSFT NVDA
+  tv-cli ta AAPL --cols momentum
+  tv-cli fund AAPL MSFT
+  tv-cli screen --limit 10 --sort change --order desc
+  tv-cli --market crypto screen --limit 5
+  tv-cli search tesla
+  tv-cli resolve Apple Microsoft
+  tv-cli --build-cache           # build symbol cache for fast search
+  tv-cli --serve                 # daemon mode (fast repeated queries)
+  tv-cli --install
+
+Column groups: {colgroups}
+Templates:      {templates}
+Markets:        {markers}
+Exit codes:     0=ok  1=error  2=no_data  3=bad_symbol
+        """.strip(),
+    )
+
+    # Global flags
+    p.add_argument("-o", "--out", help="Write full JSON to file, stdout gets pointer")
+    p.add_argument("--json", action="store_true", help="Inline minified JSON output")
+    p.add_argument("--compact", action="store_true",
+                   help="Compact human-readable output (default)")
+    p.add_argument("--market", default="america",
+                   help=f"Market (default: america): {markers}")
+    p.add_argument("--cols", "--template", dest="cols", default=None,
+                   help=f"Column group or template: {colgroups} / {templates}")
+    p.add_argument("--install", action="store_true",
+                   help="Symlink tv-cli to ~/.local/bin/")
+    p.add_argument("--list-columns", action="store_true",
+                   help="List all column groups and templates")
+    p.add_argument("--list-templates", action="store_true",
+                   help="List all templates with fields")
+    p.add_argument("--list-markets", action="store_true",
+                   help="List available markets")
+    p.add_argument("--list-indicators", action="store_true",
+                   help="List available indicators/columns (searchable)")
+    p.add_argument("--find", default=None,
+                   help="Search for indicators/columns matching query")
+    p.add_argument("--build-cache", action="store_true",
+                   help="Build local symbol cache for fast search (~5s, one-time)")
+    p.add_argument("--serve", action="store_true",
+                   help="Daemon mode: read JSON-line requests from stdin")
+
+    sub = p.add_subparsers(dest="command")
+
+    q = sub.add_parser("quote", help="Get price quotes")
+    q.add_argument("symbols", nargs="+", help="Tickers e.g. NASDAQ:AAPL or just AAPL")
+
+    t = sub.add_parser("ta", help="Get technical indicators (RSI, MACD, MAs, BB, etc.)")
+    t.add_argument("symbols", nargs="+", help="Tickers")
+
+    f = sub.add_parser("fund", help="Get fundamental data (P/E, market cap, revenue)")
+    f.add_argument("symbols", nargs="+", help="Tickers")
+
+    s = sub.add_parser("screen", help="Scan market (top movers)")
+    s.add_argument("--sort", default="volume", help="Sort field (default: volume)")
+    s.add_argument("--order", default="desc", choices=["asc", "desc"],
+                   help="Sort order (default: desc)")
+    s.add_argument("--limit", type=int, default=10, help="Max results (default: 10)")
+    s.add_argument("--no-quality", action="store_true",
+                   help="Disable quality filters")
+
+    sr = sub.add_parser("search", help="Search symbols by name")
+    sr.add_argument("query", help="Search string (e.g. tesla, bitcoin)")
+    sr.add_argument("--limit", type=int, default=10, help="Max results")
+
+    r = sub.add_parser("resolve", help="Map company names to TradingView tickers")
+    r.add_argument("names", nargs="+", help="Company/crypto names to resolve")
+
+    # history — OHLCV data from Yahoo Finance
+    h = sub.add_parser("history", help="Get historical OHLCV data (Yahoo Finance)")
+    h.add_argument("symbols", nargs="+", help="Tickers")
+    h.add_argument("--range", default="1mo",
+                   help=f"Time range (default: 1mo): {', '.join(sorted(RANGES))}")
+    h.add_argument("--interval", default="1d",
+                   help=f"Bar interval (default: 1d): {', '.join(sorted(INTERVALS))}")
+    h.add_argument("--compact-close", action="store_true",
+                   help="Return only dates + close prices (token-efficient)")
+
+    # candles — detect active candle patterns
+    cl = sub.add_parser("candles", help="Detect active candlestick patterns")
+    cl.add_argument("symbols", nargs="+", help="Tickers")
+
+    # premarket — pre-market data
+    pm = sub.add_parser("premarket", help="Get pre-market trading data")
+    pm.add_argument("symbols", nargs="+", help="Tickers")
+
+    # postmarket — after-hours data
+    am = sub.add_parser("postmarket", help="Get after-hours/post-market data")
+    am.add_argument("symbols", nargs="+", help="Tickers")
+
+    # sectors — sector/industry heatmap
+    sec = sub.add_parser("sectors", help="Sector/industry classification heatmap")
+    sec.add_argument("--limit", type=int, default=20, help="Max stocks to classify (default: 20)")
+
+    # macro — economic indicators
+    mc = sub.add_parser("macro", help="US economic indicators (interest rates, GDP, CPI, etc.)")
+    mc.add_argument("indicators", nargs="*",
+                    help="ECONOMICS indicators (default: USINTR USIRYY USGDP USUNR USM2 USCPI)")
+
+    # backtest — single symbol backtest
+    bt = sub.add_parser("backtest", help="Backtest a strategy on a symbol")
+    bt.add_argument("symbol", help="Ticker to backtest")
+    bt.add_argument("--strategy", default="sma_cross",
+                    help=f"Strategy: {', '.join(sorted(STRATEGIES.keys()))} (default: sma_cross)")
+    bt.add_argument("--range", default="2y",
+                    help=f"History range (default: 2y): {', '.join(sorted(RANGES))}")
+    bt.add_argument("--fast", type=int, default=None, help="Fast MA period (for sma_cross/macd_cross)")
+    bt.add_argument("--slow", type=int, default=None, help="Slow MA period")
+    bt.add_argument("--period", type=int, default=None, help="RSI/BB period")
+    bt.add_argument("--oversold", type=int, default=None, help="RSI oversold threshold")
+    bt.add_argument("--overbought", type=int, default=None, help="RSI overbought threshold")
+    bt.add_argument("--rule", default=None,
+                    help="Entry rule expression (e.g. 'rsi(14) < 30 AND sma(20) > sma(50)')")
+    bt.add_argument("--exit", default=None,
+                    help="Exit rule expression (e.g. 'rsi(14) > 70 OR close < sma(20)')")
+    bt.add_argument("--custom", default=None,
+                    help="Path to Python file with custom strategy function")
+    bt.add_argument("--sweep", default=None,
+                    help="Param sweep: 'fast=5,10,20;slow=30,50,100'")
+    bt.add_argument("--stop-loss", type=float, default=None,
+                    help="Fixed stop loss % (e.g. 5 = 5%% below entry)")
+    bt.add_argument("--take-profit", type=float, default=None,
+                    help="Fixed take profit % (e.g. 10 = 10%% above entry)")
+    bt.add_argument("--trailing-stop", type=float, default=None,
+                    help="ATR trailing stop multiple (e.g. 3 = 3x ATR)")
+    bt.add_argument("--max-hold", type=int, default=None,
+                    help="Max holding period in bars/days")
+    bt.add_argument("--position-pct", type=float, default=100,
+                    help="Position size %% of capital (default: 100)")
+    bt.add_argument("--benchmark", action="store_true",
+                    help="Compare against SPY buy-and-hold")
+    bt.add_argument("--risk", default=None,
+                    help="Risk preset: conservative, moderate, aggressive")
+
+    # pipeline — screen → history → backtest → rank
+    pl = sub.add_parser("pipeline", help="Screen market, backtest all candidates, rank results")
+    pl.add_argument("--strategy", default="sma_cross",
+                    help=f"Strategy: {', '.join(sorted(STRATEGIES.keys()))}")
+    pl.add_argument("--screen-sort", default="volume", help="Screen sort field (default: volume)")
+    pl.add_argument("--screen-limit", type=int, default=10,
+                    help="Candidates to screen (default: 10)")
+    pl.add_argument("--history-range", default="1y",
+                    help=f"History range per candidate (default: 1y)")
+    pl.add_argument("--top", type=int, default=5,
+                    help="Top N results to show (default: 5)")
+
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    # ── Discovery commands (no subcommand needed) ──────────────────────
+    if args.install:
+        do_install()
+        return
+    if args.list_columns or args.list_templates:
+        cmd_list_columns()
+        return
+    if args.list_markets:
+        cmd_list_markets()
+        return
+    if args.list_indicators:
+        print("Available indicators (use --find <query> to search):")
+        print(f"  Candle patterns: {len(CANDLE_PATTERNS)} — use 'candles' command")
+        print(f"  Premarket: {len(PREMARKET_COLS)} — use 'premarket' command")
+        print(f"  Postmarket: {len(POSTMARKET_COLS)} — use 'postmarket' command")
+        print(f"  Classification: {len(CLASSIFICATION_COLS)} — use 'sectors' command")
+        print(f"  Performance: {len(PERFORMANCE_COLS)} — use --cols perf")
+        print(f"  Volatility: {len(VOLATILITY_COLS)} — use --cols volatility")
+        print(f"  Liquidity: {len(LIQUIDITY_COLS)} — use --cols liquidity")
+        print(f"  Templates: {', '.join(sorted(TEMPLATES.keys()))}")
+        print(f"  Column groups: {', '.join(sorted(COLUMNS.keys()))}")
+        print(f"\nRun: tv-cli --find <keyword> to search all ~400 indicators")
+        return
+    if args.find:
+        matches = find_indicator(args.find)
+        print(f"Indicators matching '{args.find}' ({len(matches)} found):")
+        for m in matches:
+            print(f"  {m}")
+        return
+    if args.build_cache:
+        data, code = build_cache(args.market)
+        print(f"Cached {data['totalCount']} symbols for {args.market}")
+        sys.exit(code)
+    if args.serve:
+        cmd_serve(args.market)
+        return
+
+    # ── Subcommand required ───────────────────────────────────────────
+    if not args.command:
+        parser.print_help()
+        sys.exit(1)
+
+    try:
+        cols = args.cols
+
+        if args.command == "quote":
+            data, code = quote(args.symbols, market=args.market,
+                              columns=cols or "quote")
+        elif args.command == "ta":
+            if cols:
+                data, code = quote(args.symbols, market=args.market, columns=cols)
+            else:
+                data, code = ta(args.symbols, market=args.market)
+        elif args.command == "fund":
+            if cols:
+                data, code = quote(args.symbols, market=args.market, columns=cols)
+            else:
+                data, code = fund(args.symbols, market=args.market)
+        elif args.command == "screen":
+            data, code = screen(market=args.market, sort_by=args.sort,
+                               sort_order=args.order, limit=args.limit,
+                               quality=not args.no_quality,
+                               columns=cols or "sc")
+        elif args.command == "search":
+            data, code = search(args.query, market=args.market, limit=args.limit)
+        elif args.command == "resolve":
+            data, code = resolve(args.names)
+        elif args.command == "history":
+            from commands.history import history_compact
+            if args.compact_close:
+                data = history_compact(args.symbols, args.range,
+                                       args.interval, args.market)
+                print(json.dumps(data, separators=(",", ":")))
+                sys.exit(EXIT_OK)
+            data = history(args.symbols, args.range, args.interval, args.market)
+            code = EXIT_OK if data["totalCount"] > 0 else EXIT_NO_DATA
+        elif args.command == "candles":
+            data, code = candles(args.symbols, market=args.market)
+        elif args.command == "premarket":
+            data, code = premarket(args.symbols, market=args.market)
+        elif args.command == "postmarket":
+            data, code = postmarket(args.symbols, market=args.market)
+        elif args.command == "sectors":
+            data, code = sectors(market=args.market, limit=args.limit)
+        elif args.command == "macro":
+            data, code = macro(args.indicators if args.indicators else None)
+        elif args.command == "backtest":
+            params = {}
+            if args.fast is not None: params["fast"] = args.fast
+            if args.slow is not None: params["slow"] = args.slow
+            if args.period is not None: params["period"] = args.period
+            if args.oversold is not None: params["oversold"] = args.oversold
+            if args.overbought is not None: params["overbought"] = args.overbought
+
+            # Rule-based strategy
+            if args.rule:
+                from commands.custom import rule_strategy, _run_strategy
+                from commands.history import history as yf_hist
+                exit_rule = args.exit or "close < sma(20)"
+                print(f"[backtest] Entry: {args.rule}", file=sys.stderr)
+                print(f"[backtest] Exit:  {exit_rule}", file=sys.stderr)
+                strat_fn = rule_strategy(args.rule, exit_rule)
+                hist_data = yf_hist([args.symbol], args.range, "1d", args.market)
+                bars = hist_data['data']
+                result = _run_strategy(
+                    [b['d'][4] for b in bars], [b['d'][1] for b in bars],
+                    [b['d'][2] for b in bars], [b['d'][3] for b in bars],
+                    [b['d'][5] for b in bars], [b['d'][0] for b in bars],
+                    strat_fn, {})
+                s = result.summary()
+                s['symbol'] = args.symbol
+                print(f"\n{args.symbol} — custom rule ({hist_data['totalCount']} bars)", file=sys.stderr)
+                print(f"  Return: {s['total_return']:+.1f}%  Sharpe: {s['sharpe']:.2f}  MaxDD: {s['max_drawdown']:.1f}%", file=sys.stderr)
+                print(f"  Win rate: {s['win_rate']:.0f}%  Trades: {s['closed_trades']}", file=sys.stderr)
+                print(json.dumps(s, indent=2))
+                sys.exit(EXIT_OK)
+
+            # Custom Python file strategy
+            if args.custom:
+                from commands.custom import load_custom_strategy, _run_strategy
+                from commands.history import history as yf_hist
+                strat_fn = load_custom_strategy(args.custom)
+                hist_data = yf_hist([args.symbol], args.range, "1d", args.market)
+                bars = hist_data['data']
+                result = _run_strategy(
+                    [b['d'][4] for b in bars], [b['d'][1] for b in bars],
+                    [b['d'][2] for b in bars], [b['d'][3] for b in bars],
+                    [b['d'][5] for b in bars], [b['d'][0] for b in bars],
+                    strat_fn, params)
+                s = result.summary()
+                s['symbol'] = args.symbol
+                print(json.dumps(s, indent=2))
+                sys.exit(EXIT_OK)
+
+            # Parameter sweep
+            if args.sweep:
+                from commands.custom import param_sweep
+                from commands.history import history as yf_hist
+                sweep = {}
+                for part in args.sweep.split(';'):
+                    k, v = part.split('=')
+                    sweep[k.strip()] = [int(x) for x in v.split(',')]
+                print(f"[backtest] Sweeping: {sweep}", file=sys.stderr)
+                hist_data = yf_hist([args.symbol], args.range, "1d", args.market)
+                results = param_sweep(hist_data, args.strategy, sweep)
+                print(f"\nTop 10 parameter combinations for {args.strategy} on {args.symbol}:", file=sys.stderr)
+                print(f"{'Params':<30s} {'Return':>8s} {'Sharpe':>7s} {'DD%':>6s} {'Win%':>6s}", file=sys.stderr)
+                print("-" * 62, file=sys.stderr)
+                for r in results[:10]:
+                    pstr = ','.join(f'{k}={v}' for k,v in r['params'].items())
+                    print(f"{pstr:<30s} {r['total_return']:>+7.1f}% {r['sharpe']:>6.2f} {r['max_drawdown']:>5.1f}% {r['win_rate']:>5.1f}%", file=sys.stderr)
+                print(json.dumps(results[:10], indent=2))
+                sys.exit(EXIT_OK)
+
+            # Built-in strategy
+            # Build risk config
+            risk_config = {}
+            if args.stop_loss is not None: risk_config["stop_loss_pct"] = args.stop_loss
+            if args.take_profit is not None: risk_config["take_profit_pct"] = args.take_profit
+            if args.trailing_stop is not None: risk_config["trailing_stop_atr"] = args.trailing_stop
+            if args.max_hold is not None: risk_config["max_hold_days"] = args.max_hold
+            if args.position_pct != 100: risk_config["position_pct"] = args.position_pct
+
+            # Risk presets
+            if args.risk:
+                presets = {
+                    "conservative": {"stop_loss_pct": 3, "position_pct": 25},
+                    "moderate": {"stop_loss_pct": 5, "trailing_stop_atr": 3, "position_pct": 50},
+                    "aggressive": {"trailing_stop_atr": 2, "position_pct": 100},
+                }
+                if args.risk in presets:
+                    risk_config.update(presets[args.risk])
+                    print(f"[backtest] Risk preset: {args.risk} → {presets[args.risk]}", file=sys.stderr)
+
+            result = single_backtest(args.symbol, args.strategy,
+                                     args.range, params or None, args.market,
+                                     risk_config=risk_config if risk_config else None)
+
+            if args.benchmark:
+                from commands.history import history as yf_hist
+                from commands.backtest import compare_benchmark
+                bh_data = yf_hist([args.symbol], args.range, "1d", args.market)
+                cmp = compare_benchmark(result, bh_data)
+                result_dict = result.summary() if hasattr(result, 'summary') else result
+                result_dict["benchmark"] = cmp
+                print(json.dumps(result_dict, indent=2))
+            else:
+                print(json.dumps(result, indent=2))
+            sys.exit(EXIT_OK if "error" not in result else EXIT_ERROR)
+        elif args.command == "pipeline":
+            data = pipeline(market=args.market, strategy=args.strategy,
+                           screen_sort=args.screen_sort,
+                           screen_limit=args.screen_limit,
+                           history_range=args.history_range,
+                           top_n=args.top)
+            print(json.dumps(data, indent=2))
+            code = EXIT_OK if data["results"] else EXIT_NO_DATA
+        else:
+            parser.print_help()
+            sys.exit(1)
+
+        output = handle_output(data, outfile=args.out,
+                               inline=args.json, compact=args.compact)
+        print(output)
+        sys.exit(code)
+
+    except Exception as e:
+        print(error_out(str(e)), file=sys.stderr)
+        sys.exit(EXIT_ERROR)
+
+
+if __name__ == "__main__":
+    main()
